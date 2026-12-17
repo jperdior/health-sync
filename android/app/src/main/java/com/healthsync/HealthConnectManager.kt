@@ -355,14 +355,40 @@ class HealthConnectManager(private val context: Context) {
         return kotlin.math.round(value * 10.0) / 10.0
     }
 
-    /** Record types this app can read with the permissions currently granted. */
+    /**
+     * High-frequency types left out of the Drive file: they made it far too big
+     * (15 MB) and their daily totals are already in the snapshots.
+     */
+    private val excludedFromExport: Set<KClass<out Record>> = setOf(
+        ActiveCaloriesBurnedRecord::class,
+        CyclingPedalingCadenceRecord::class,
+        DistanceRecord::class,
+        ElevationGainedRecord::class,
+        FloorsClimbedRecord::class,
+        HeartRateRecord::class,
+        HeartRateVariabilityRmssdRecord::class,
+        OxygenSaturationRecord::class,
+        PowerRecord::class,
+        RespiratoryRateRecord::class,
+        SkinTemperatureRecord::class,
+        SpeedRecord::class,
+        StepsCadenceRecord::class,
+        StepsRecord::class,
+    )
+
+    private val exportedRecordTypes = supportedRecordTypes.filter { it !in excludedFromExport }
+
+    /** Exported record types this app can read with the permissions currently granted. */
     fun grantedRecordTypes(granted: Set<String>): List<KClass<out Record>> {
-        return supportedRecordTypes.filter { HealthPermission.getReadPermission(it) in granted }
+        return exportedRecordTypes.filter { HealthPermission.getReadPermission(it) in granted }
     }
 
-    /** All supported record type names, in export order. */
+    /** Exported record type names, in export order. */
     val supportedRecordTypeNames: List<String>
-        get() = supportedRecordTypes.map { it.java.simpleName }
+        get() = exportedRecordTypes.map { it.java.simpleName }
+
+    val excludedRecordTypeNames: List<String>
+        get() = excludedFromExport.map { it.java.simpleName }.sorted()
 
     /** Token that marks "now" for the Health Connect Changes API. */
     suspend fun changesToken(types: List<KClass<out Record>>): String {
