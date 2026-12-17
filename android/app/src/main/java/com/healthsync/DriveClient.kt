@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.time.LocalDate
 import android.util.JsonReader
 import android.util.JsonToken
+import java.io.File
 import java.io.InputStreamReader
 
 object DriveClient {
@@ -16,6 +17,7 @@ object DriveClient {
     private const val MAX_HISTORY_DAYS = 30L
     private const val PREFS = "health_sync"
     private const val KEY_FILE_URI = "drive_file_uri"
+    private const val HISTORY_FILE = "snapshots.json"
 
     fun hasFile(context: Context): Boolean {
         return fileUri(context) != null
@@ -30,16 +32,100 @@ object DriveClient {
             .edit()
             .putString(KEY_FILE_URI, uri.toString())
             .apply()
+        // New target file: make sure the next sync writes it even if nothing changed.
+        IncrementalSync.markDirty(context)
     }
 
-    fun syncSnapshot(context: Context, snapshot: HealthSnapshot) {
-        val summaryEntry = snapshotToJson(snapshot, includeRawRecords = false)
-        val fullEntry = snapshotToJson(snapshot, includeRawRecords = true)
+    /**
+     * Hash of today's summary without the fields that change on every run, used to
+     * skip the Drive upload when nothing new has happened.
+     */
+    fun summaryHash(snapshot: HealthSnapshot): String {
+        val entry = snapshotToJson(snapshot)
+        entry.remove("recorded_at")
+        entry.remove("export_window")
+        return entry.toString().hashCode().toString()
+    }
+
+    /**
+     * Writes health_data.json with the same layout as always (profile, snapshots,
+     * latest_full_export with raw_records), but streams the raw records straight from
+     * the on-device cache instead of building the whole document in memory, and
+     * without pretty-printing.
+     */
+    fun writeExport(
+        context: Context,
+        snapshot: HealthSnapshot,
+        cache: RecordCache,
+        typeNames: List<String>,
+        grantedTypeNames: Set<String>,
+        extractionErrors: JSONObject,
+        syncInfo: JSONObject
+    ) {
         val uri = fileUri(context)
             ?: throw Exception("Google Drive file not connected. Tap 'Connect Google Drive' first.")
 
-        val existing = readFile(context, uri)
-        val updated = if (existing != null) {
+        val history = updateHistory(context, uri, snapshot)
+
+        val counts = JSONObject()
+        val errors = JSONObject(extractionErrors.toString())
+        typeNames.forEach { type ->
+            counts.put(type, cache.count(type))
+            if (type !in grantedTypeNames && !errors.has(type)) {
+                errors.put(type, "Permission not granted")
+            }
+        }
+
+        val fullEntry = snapshotToJson(snapshot).apply {
+            put("raw_record_counts", counts)
+            put("extraction_errors", errors)
+            put("sync", syncInfo)
+        }
+        val fullEntryText = fullEntry.toString()
+
+        val output = context.contentResolver.openOutputStream(uri, "wt")
+            ?: throw Exception("Could not open $FILE_NAME for writing.")
+        output.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.write("{\"profile\":")
+            writer.write(history.getJSONObject("profile").toString())
+            writer.write(",\"snapshots\":")
+            writer.write(history.getJSONArray("snapshots").toString())
+            writer.write(",\"latest_full_export\":")
+            // Reopen the small summary object to append raw_records to it.
+            writer.write(fullEntryText, 0, fullEntryText.length - 1)
+            writer.write(",\"raw_records\":{")
+            typeNames.forEachIndexed { index, type ->
+                if (index > 0) writer.write(",")
+                writer.write(JSONObject.quote(type))
+                writer.write(":[")
+                var first = true
+                cache.forEachJson(type) { json ->
+                    if (!first) writer.write(",")
+                    writer.write(json)
+                    first = false
+                }
+                writer.write("]")
+            }
+            writer.write("}}}")
+        }
+    }
+
+    /**
+     * Daily summaries are kept on the phone (snapshots.json) so the big Drive file
+     * never has to be downloaded. The first time, history is seeded from Drive.
+     */
+    private fun updateHistory(context: Context, uri: Uri, snapshot: HealthSnapshot): JSONObject {
+        val local = File(context.filesDir, HISTORY_FILE)
+        val existing = if (local.exists()) {
+            runCatching { JSONObject(local.readText()) }.getOrNull()
+        } else {
+            runCatching { readFile(context, uri) }.getOrNull()
+        }
+        val summaryEntry = snapshotToJson(snapshot)
+        val updated = if (existing != null && existing.has("snapshots")) {
+            if (!existing.has("profile")) {
+                existing.put("profile", JSONObject().put("device_id", snapshot.deviceId))
+            }
             mergeEntry(existing, summaryEntry, snapshot)
         } else {
             JSONObject().apply {
@@ -50,9 +136,13 @@ object DriveClient {
                 put("snapshots", org.json.JSONArray().put(summaryEntry))
             }
         }
-        updated.put("latest_full_export", fullEntry)
-
-        writeFile(context, uri, updated)
+        val tmp = File(context.filesDir, "$HISTORY_FILE.tmp")
+        tmp.writeText(updated.toString())
+        if (!tmp.renameTo(local)) {
+            local.delete()
+            tmp.renameTo(local)
+        }
+        return updated
     }
 
     private fun fileUri(context: Context): Uri? {
@@ -199,15 +289,7 @@ private fun readJsonValue(reader: JsonReader): Any {
     }
 }
 
-    private fun writeFile(context: Context, uri: Uri, content: JSONObject) {
-        context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
-            output.writer().use { writer ->
-                writer.write(content.toString(2))
-            }
-        } ?: throw Exception("Could not open $FILE_NAME for writing.")
-    }
-
-    private fun snapshotToJson(snapshot: HealthSnapshot, includeRawRecords: Boolean): JSONObject {
+    private fun snapshotToJson(snapshot: HealthSnapshot): JSONObject {
         return JSONObject().apply {
             put("date", LocalDate.now().toString())
             put("recorded_at", snapshot.recordedAt)
@@ -264,36 +346,8 @@ private fun readJsonValue(reader: JsonReader): Any {
                     put("display_guidance", "Use median_ms for Fitbit/Health-style HRV card comparison; average_ms is a separate arithmetic average.")
                 })
             }
-            if (includeRawRecords) {
-                put("raw_records", toJsonValue(snapshot.rawRecords))
-                put("raw_record_counts", JSONObject().apply {
-                    snapshot.rawRecords.forEach { (type, records) ->
-                        put(type, records.size)
-                    }
-                })
-                put("extraction_errors", toJsonValue(snapshot.extractionErrors))
-            }
         }
     }
 
-    private fun toJsonValue(value: Any?): Any {
-        return when (value) {
-            null -> JSONObject.NULL
-            is JSONObject -> value
-            is org.json.JSONArray -> value
-            is Map<*, *> -> JSONObject().apply {
-                value.forEach { (key, entryValue) ->
-                    put(key.toString(), toJsonValue(entryValue))
-                }
-            }
-            is Iterable<*> -> org.json.JSONArray().apply {
-                value.forEach { put(toJsonValue(it)) }
-            }
-            is Array<*> -> org.json.JSONArray().apply {
-                value.forEach { put(toJsonValue(it)) }
-            }
-            is Boolean, is Number, is String -> value
-            else -> value.toString()
-        }
-    }
+    private fun toJsonValue(value: Any?): Any = JsonUtil.toJsonValue(value)
 }
