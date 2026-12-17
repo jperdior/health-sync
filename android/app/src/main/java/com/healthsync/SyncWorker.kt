@@ -7,8 +7,6 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -21,12 +19,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         if (!manager.hasPermissions()) return Result.failure()
 
         return try {
-            val snapshot = manager.readTodaySnapshot()
-            withContext(Dispatchers.IO) {
-                DriveClient.syncSnapshot(applicationContext, snapshot)
-            }
+            IncrementalSync.run(applicationContext, manager)
             Result.success()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             if (runAttemptCount < 3) Result.retry() else Result.failure()
         }
     }

@@ -18,9 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -89,47 +87,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Tap: pick the health_data.json that already exists in Drive, so whoever
+        // reads it keeps reading the same file. Long press: create a new one.
         findViewById<Button>(R.id.btnConnectDrive).setOnClickListener {
-            try {
-                updateStatus("Choose Google Drive and save as health_data.json.")
-                @Suppress("DEPRECATION")
-                startActivityForResult(createDriveFileIntent(), RC_DRIVE_FILE)
-            } catch (e: ActivityNotFoundException) {
-                updateStatus("No file picker found. Install Google Drive and try again.")
-            }
+            launchDrivePicker(
+                openDriveFileIntent(),
+                "Choose your existing health_data.json in Google Drive.\n(Long press to create a new file instead.)"
+            )
+        }
+        findViewById<Button>(R.id.btnConnectDrive).setOnLongClickListener {
+            launchDrivePicker(createDriveFileIntent(), "Choose Google Drive and save as health_data.json.")
+            true
         }
 
         findViewById<Button>(R.id.btnSyncNow).setOnClickListener {
-            lifecycleScope.launch {
-                if (!healthManager.hasPermissions()) {
-                    updateStatus("Step 1: Connect Health Connect first. Opening Health Connect settings...")
-                    openHealthConnectPermissions()
-                    return@launch
-                }
-                if (!DriveClient.hasFile(this@MainActivity)) {
-                    updateStatus("Step 2: Connect Google Drive first.")
-                    return@launch
-                }
-                updateStatus("Syncing to Google Drive...")
-                try {
-                    val snapshot = healthManager.readTodaySnapshot()
-                    withContext(Dispatchers.IO) {
-                        DriveClient.syncSnapshot(applicationContext, snapshot)
-                    }
-                    val rawRecordCount = snapshot.rawRecords.values.sumOf { it.size }
-                    val rawTypeCount = snapshot.rawRecords.count { it.value.isNotEmpty() }
-                    updateStatus(
-                        "Synced to Drive!\n" +
-                        "Steps: ${snapshot.steps ?: "--"}\n" +
-                        "HR: ${snapshot.heartRateAvg ?: "--"} bpm\n" +
-                        "Calories: ${snapshot.caloriesTotal ?: "--"} kcal\n" +
-                        "Sleep: ${snapshot.sleepDurationMinutes?.let { "${it / 60}h ${it % 60}m" } ?: "--"}\n" +
-                        "Raw records: $rawRecordCount across $rawTypeCount types"
-                    )
-                } catch (e: Exception) {
-                    updateStatus("Sync failed: ${e.message}")
-                }
-            }
+            syncNow(forceFull = false)
+        }
+        // Long press: throw away the local cache and export the last 30 days again.
+        findViewById<Button>(R.id.btnSyncNow).setOnLongClickListener {
+            syncNow(forceFull = true)
+            true
         }
 
         findViewById<Button>(R.id.btnSchedule).setOnClickListener {
@@ -148,6 +125,39 @@ class MainActivity : AppCompatActivity() {
                 requestNotificationPermissionIfNeeded()
                 requestBatteryOptimizationExemption()
                 updateStatus("Auto sync active. Syncing once now, then Android will run background sync about every 15 min.")
+            }
+        }
+    }
+
+    private fun syncNow(forceFull: Boolean) {
+        lifecycleScope.launch {
+            if (!healthManager.hasPermissions()) {
+                updateStatus("Step 1: Connect Health Connect first. Opening Health Connect settings...")
+                openHealthConnectPermissions()
+                return@launch
+            }
+            if (!DriveClient.hasFile(this@MainActivity)) {
+                updateStatus("Step 2: Connect Google Drive first.")
+                return@launch
+            }
+            updateStatus(
+                if (forceFull) "Full resync: reading the last 30 days..." else "Syncing to Google Drive..."
+            )
+            try {
+                val result = IncrementalSync.run(applicationContext, healthManager, forceFull)
+                val snapshot = result.snapshot
+                updateStatus(
+                    (if (result.uploaded) "Synced to Drive!\n" else "Already up to date, nothing uploaded.\n") +
+                    "Mode: ${result.mode} (+${result.upserted} / -${result.deleted} / pruned ${result.pruned})\n" +
+                    "Steps: ${snapshot.steps ?: "--"}\n" +
+                    "HR: ${snapshot.heartRateAvg ?: "--"} bpm\n" +
+                    "Calories: ${snapshot.caloriesTotal ?: "--"} kcal\n" +
+                    "Sleep: ${snapshot.sleepDurationMinutes?.let { "${it / 60}h ${it % 60}m" } ?: "--"}\n" +
+                    "Raw records: ${result.totalRecords} across ${result.typesWithData} types"
+                )
+            } catch (e: Throwable) {
+                // Catch everything (including OutOfMemoryError) so the app never closes.
+                updateStatus("Sync failed: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -219,6 +229,27 @@ class MainActivity : AppCompatActivity() {
                 "Install or update required"
             }
             else -> "Unavailable on this phone"
+        }
+    }
+
+    private fun launchDrivePicker(intent: Intent, message: String) {
+        try {
+            updateStatus(message)
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, RC_DRIVE_FILE)
+        } catch (e: ActivityNotFoundException) {
+            updateStatus("No file picker found. Install Google Drive and try again.")
+        }
+    }
+
+    private fun openDriveFileIntent(): Intent {
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
     }
 

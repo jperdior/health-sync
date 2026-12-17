@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.request.ChangesTokenRequest
+import androidx.health.connect.client.response.ChangesResponse
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
 import androidx.health.connect.client.records.metadata.DataOrigin
@@ -49,9 +51,7 @@ data class HealthSnapshot(
     val summaryDataOrigins: List<String>,
     val allSourcesSteps: Long?,
     val allSourcesDistanceMeters: Long?,
-    val allSourcesCaloriesTotal: Long?,
-    val rawRecords: Map<String, List<Map<String, Any?>>>,
-    val extractionErrors: Map<String, String>
+    val allSourcesCaloriesTotal: Long?
 )
 
 class HealthConnectManager(private val context: Context) {
@@ -169,7 +169,6 @@ class HealthConnectManager(private val context: Context) {
         val now = Instant.now()
         val todayRange = TimeRangeFilter.between(startOfDay, now)
         val exportStart = now.minusSeconds(EXPORT_HISTORY_DAYS * 24 * 60 * 60)
-        val exportRange = TimeRangeFilter.between(exportStart, now)
 
         // Sleep: look back 24h to catch last night
         val sleepRange = TimeRangeFilter.between(
@@ -180,7 +179,6 @@ class HealthConnectManager(private val context: Context) {
         val sleep = readOptional { readSleep(sleepRange) }
         val hrv = readOptional { readHrvStats(sleepRange) }
         val summary = readOptional { readDailySummary(todayRange) }
-        val export = readRawRecords(exportRange)
 
         return HealthSnapshot(
             deviceId = android.provider.Settings.Secure.getString(
@@ -215,9 +213,7 @@ class HealthConnectManager(private val context: Context) {
             summaryDataOrigins = summary?.dataOrigins.orEmpty(),
             allSourcesSteps = summary?.allSourcesSteps,
             allSourcesDistanceMeters = summary?.allSourcesDistanceMeters,
-            allSourcesCaloriesTotal = summary?.allSourcesCaloriesTotal,
-            rawRecords = export.records,
-            extractionErrors = export.errors
+            allSourcesCaloriesTotal = summary?.allSourcesCaloriesTotal
         )
     }
 
@@ -320,11 +316,6 @@ class HealthConnectManager(private val context: Context) {
         return (result[StepsRecord.COUNT_TOTAL] ?: 0L) > 0L
     }
 
-    data class RawExport(
-        val records: Map<String, List<Map<String, Any?>>>,
-        val errors: Map<String, String>
-    )
-
     data class HrvStats(
         val averageMs: Double,
         val medianMs: Double,
@@ -364,50 +355,72 @@ class HealthConnectManager(private val context: Context) {
         return kotlin.math.round(value * 10.0) / 10.0
     }
 
-    private suspend fun readRawRecords(range: TimeRangeFilter): RawExport {
-        val recordsByType = linkedMapOf<String, List<Map<String, Any?>>>()
-        val errorsByType = linkedMapOf<String, String>()
-
-        for (recordType in supportedRecordTypes) {
-            val name = recordType.java.simpleName
-            try {
-                val records = readRecordsUntyped(recordType, range)
-                recordsByType[name] = records.map { recordToMap(it) }
-            } catch (e: SecurityException) {
-                recordsByType[name] = emptyList()
-                errorsByType[name] = "Permission not granted"
-            } catch (e: Exception) {
-                recordsByType[name] = emptyList()
-                errorsByType[name] = e.message ?: e.javaClass.simpleName
-            }
-        }
-
-        return RawExport(recordsByType, errorsByType)
+    /** Record types this app can read with the permissions currently granted. */
+    fun grantedRecordTypes(granted: Set<String>): List<KClass<out Record>> {
+        return supportedRecordTypes.filter { HealthPermission.getReadPermission(it) in granted }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private suspend fun readRecordsUntyped(
-        recordType: KClass<out Record>,
-        range: TimeRangeFilter
-    ): List<Record> {
-        val allRecords = mutableListOf<Record>()
-        var pageToken: String? = null
+    /** All supported record type names, in export order. */
+    val supportedRecordTypeNames: List<String>
+        get() = supportedRecordTypes.map { it.java.simpleName }
 
+    /** Token that marks "now" for the Health Connect Changes API. */
+    suspend fun changesToken(types: List<KClass<out Record>>): String {
+        return client.getChangesToken(ChangesTokenRequest(recordTypes = types.toSet()))
+    }
+
+    /** One page of changes since [token]. */
+    suspend fun readChanges(token: String): ChangesResponse {
+        return client.getChanges(token)
+    }
+
+    /**
+     * Reads the newest records of [recordType] in [since, until), newest first,
+     * stopping at [limit] records. Pages are handed to [onRecord] one by one so the
+     * caller never has to keep every Health Connect object alive at once.
+     */
+    @Suppress("UNCHECKED_CAST")
+    suspend fun readRecentRecords(
+        recordType: KClass<out Record>,
+        since: Instant,
+        until: Instant,
+        limit: Int,
+        onRecord: (Record) -> Unit
+    ): Int {
+        var count = 0
+        var pageToken: String? = null
         do {
             val response = client.readRecords(
                 ReadRecordsRequest(
                     recordType = recordType as KClass<Record>,
-                    timeRangeFilter = range,
-                    ascendingOrder = (recordType != HeartRateRecord::class),
+                    timeRangeFilter = TimeRangeFilter.between(since, until),
+                    ascendingOrder = false,
                     pageSize = PAGE_SIZE,
                     pageToken = pageToken,
                 )
             )
-            allRecords += response.records
+            for (record in response.records) {
+                if (count >= limit) break
+                onRecord(record)
+                count++
+            }
             pageToken = response.pageToken
-        } while (pageToken != null && allRecords.size < MAX_RECORDS_PER_TYPE)
+        } while (pageToken != null && count < limit)
+        return count
+    }
 
-        return allRecords.take(MAX_RECORDS_PER_TYPE)
+    /** Serializes a record to the same JSON shape the export has always used. */
+    fun recordToJson(record: Record): String {
+        return JsonUtil.toJsonValue(recordToMap(record)).toString()
+    }
+
+    /** Start time of an interval record, or time of an instant record. */
+    fun recordTime(record: Record): Instant? {
+        for (getter in listOf("getStartTime", "getTime")) {
+            val value = runCatching { record.javaClass.getMethod(getter).invoke(record) }.getOrNull()
+            if (value is Instant) return value
+        }
+        return null
     }
 
     private fun recordToMap(record: Record): Map<String, Any?> {
@@ -531,9 +544,8 @@ class HealthConnectManager(private val context: Context) {
     }
 
     companion object {
-        private const val EXPORT_HISTORY_DAYS = 30L
-        private const val PAGE_SIZE = 500
-        private const val MAX_RECORDS_PER_TYPE = 5_000
+        const val EXPORT_HISTORY_DAYS = 30L
+        private const val PAGE_SIZE = 1000
         private const val MAX_SERIALIZATION_DEPTH = 5
         private val PREFERRED_DAILY_SUMMARY_ORIGINS = listOf(
             "com.fitbit.FitbitMobile",
