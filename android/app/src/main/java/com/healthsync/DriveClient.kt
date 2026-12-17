@@ -59,6 +59,7 @@ object DriveClient {
         cache: RecordCache,
         typeNames: List<String>,
         grantedTypeNames: Set<String>,
+        excludedTypeNames: List<String>,
         extractionErrors: JSONObject,
         syncInfo: JSONObject
     ) {
@@ -80,6 +81,8 @@ object DriveClient {
             put("raw_record_counts", counts)
             put("extraction_errors", errors)
             put("sync", syncInfo)
+            put("excluded_record_types", org.json.JSONArray(excludedTypeNames))
+            put("excluded_record_types_note", "High-frequency records left out to keep this file small; their daily totals are in snapshots.")
         }
         val fullEntryText = fullEntry.toString()
 

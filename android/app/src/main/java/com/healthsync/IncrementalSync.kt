@@ -46,6 +46,9 @@ object IncrementalSync {
 
     const val MAX_RECORDS_PER_TYPE = 5_000
 
+    /** Raw records budget; summaries and metadata add well under 1 MB on top. */
+    const val RAW_BYTES_BUDGET = 6_500_000L
+
     private val mutex = Mutex()
 
     fun markDirty(context: Context) {
@@ -102,7 +105,7 @@ object IncrementalSync {
             token = pending.nextToken
         }
 
-        val pruned = prune(cache, cutoffMs)
+        val pruned = prune(cache, cutoffMs) + trimToBudget(cache)
 
         val changed = mode == "full" || upserted > 0 || deleted > 0 || pruned > 0
         prefs.edit()
@@ -124,6 +127,7 @@ object IncrementalSync {
                 cache = cache,
                 typeNames = manager.supportedRecordTypeNames,
                 grantedTypeNames = types.map { it.java.simpleName }.toSet(),
+                excludedTypeNames = manager.excludedRecordTypeNames,
                 extractionErrors = errors,
                 syncInfo = JSONObject().apply {
                     put("mode", mode)
@@ -247,6 +251,29 @@ object IncrementalSync {
             }
         }
         return pruned
+    }
+
+    /**
+     * Keeps the raw records under [RAW_BYTES_BUDGET] so the Drive file stays small
+     * enough to download: drops the oldest records of the biggest type until it fits.
+     */
+    private fun trimToBudget(cache: RecordCache): Int {
+        val sizes = cache.typeNames().associateWith { cache.bytes(it) }.toMutableMap()
+        var total = sizes.values.sum()
+        var trimmed = 0
+        while (total > RAW_BYTES_BUDGET) {
+            val (type, size) = sizes.maxByOrNull { it.value } ?: break
+            val entries = cache.load(type).values.sortedByDescending { it.timeMs }
+            if (entries.isEmpty()) break
+            val drop = maxOf(1, entries.size / 10)
+            val kept = entries.dropLast(drop)
+            cache.save(type, kept)
+            trimmed += drop
+            val newSize = cache.bytes(type)
+            total -= size - newSize
+            sizes[type] = newSize
+        }
+        return trimmed
     }
 
     /** Newest first, at most [MAX_RECORDS_PER_TYPE]. */

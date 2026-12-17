@@ -87,6 +87,12 @@ class RecordCache(context: Context) {
         return file.useLines { lines -> lines.count { it.isNotBlank() } }
     }
 
+    /** Approximate size of the stored JSON for [type], in bytes. */
+    fun bytes(type: String): Long {
+        val file = file(type)
+        return if (file.exists()) file.length() else 0L
+    }
+
     private fun file(type: String) = File(dir, "$type$SUFFIX")
 
     companion object {
