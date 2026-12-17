@@ -37,7 +37,7 @@ are stored in the app.
 Download the latest installable APK from GitHub Releases:
 
 ```text
-https://github.com/manikverma675/health-sync/releases/latest/download/HealthSync.apk
+https://github.com/jperdior/health-sync/releases/latest/download/HealthSync.apk
 ```
 
 This is a universal debug-signed APK intended for sideloading. It works on

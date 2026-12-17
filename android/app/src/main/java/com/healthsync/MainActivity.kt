@@ -87,14 +87,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Tap: pick the health_data.json that already exists in Drive, so whoever
+        // reads it keeps reading the same file. Long press: create a new one.
         findViewById<Button>(R.id.btnConnectDrive).setOnClickListener {
-            try {
-                updateStatus("Choose Google Drive and save as health_data.json.")
-                @Suppress("DEPRECATION")
-                startActivityForResult(createDriveFileIntent(), RC_DRIVE_FILE)
-            } catch (e: ActivityNotFoundException) {
-                updateStatus("No file picker found. Install Google Drive and try again.")
-            }
+            launchDrivePicker(
+                openDriveFileIntent(),
+                "Choose your existing health_data.json in Google Drive.\n(Long press to create a new file instead.)"
+            )
+        }
+        findViewById<Button>(R.id.btnConnectDrive).setOnLongClickListener {
+            launchDrivePicker(createDriveFileIntent(), "Choose Google Drive and save as health_data.json.")
+            true
         }
 
         findViewById<Button>(R.id.btnSyncNow).setOnClickListener {
@@ -226,6 +229,27 @@ class MainActivity : AppCompatActivity() {
                 "Install or update required"
             }
             else -> "Unavailable on this phone"
+        }
+    }
+
+    private fun launchDrivePicker(intent: Intent, message: String) {
+        try {
+            updateStatus(message)
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, RC_DRIVE_FILE)
+        } catch (e: ActivityNotFoundException) {
+            updateStatus("No file picker found. Install Google Drive and try again.")
+        }
+    }
+
+    private fun openDriveFileIntent(): Intent {
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
     }
 
